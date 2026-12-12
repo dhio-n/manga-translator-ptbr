@@ -59,7 +59,7 @@ class TestLiveHttpServer(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         data = r.json()
         self.assertEqual(data.get("status"), "ok")
-        self.assertEqual(data.get("version"), "2.2.0")
+        self.assertEqual(data.get("version"), "2.3.0")
         self.assertIn("detect", data.get("features", []))
         self.assertIn("translate-region", data.get("features", []))
 
