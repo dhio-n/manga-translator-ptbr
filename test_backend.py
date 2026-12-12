@@ -23,7 +23,9 @@ import json
 import base64
 import re
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import requests
 import numpy as np
 from PIL import Image
@@ -49,6 +51,9 @@ try:
 except Exception as e:
     has_wordninja = False
     print(f" [!] Aviso: wordninja não disponível: {e}")
+
+_CACHE_LOCK = threading.Lock()
+_OCR_LOCK = threading.Lock()
 
 # --- Cache em memória para traduções (evita requisições repetidas e acelera leitura) ---
 TRANSLATION_CACHE = {
@@ -196,7 +201,8 @@ def translate_text(text: str) -> str:
     final_result = post_process_manga_text(final_result)
 
     if final_result:
-        TRANSLATION_CACHE[cleaned] = final_result
+        with _CACHE_LOCK:
+            TRANSLATION_CACHE[cleaned] = final_result
 
     return final_result
 
@@ -285,13 +291,21 @@ def detect_manga_regions(raw_bytes: bytes):
         return page_id, cached["regions"], cached["width"], cached["height"], True
 
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    # Reduz páginas muito grandes antes do OCR: as coordenadas são
+    # normalizadas (0-1000), então o alinhamento dos balões não muda,
+    # mas o tempo de detecção cai bastante.
+    MAX_OCR_WIDTH = 1400
+    if img.width > MAX_OCR_WIDTH:
+        ratio = MAX_OCR_WIDTH / img.width
+        img = img.resize((MAX_OCR_WIDTH, int(img.height * ratio)), Image.LANCZOS)
     orig_w, orig_h = img.size
 
     if not ocr_engine:
         return page_id, [], orig_w, orig_h, False
 
     np_img = np.array(img)
-    ocr_result, _ = ocr_engine(np_img)
+    with _OCR_LOCK:
+        ocr_result, _ = ocr_engine(np_img)
 
     if not ocr_result:
         # Armazena página vazia para evitar OCR repetido
@@ -382,8 +396,9 @@ def process_manga_image(raw_bytes: bytes):
     page_id, regions, orig_w, orig_h, _ = detect_manga_regions(raw_bytes)
     final_translations = []
 
-    for reg in regions:
-        translated_pt = translate_text(reg["source_text"])
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        translated_texts = list(pool.map(lambda r: translate_text(r["source_text"]), regions))
+    for reg, translated_pt in zip(regions, translated_texts):
         if not translated_pt:
             continue
         final_translations.append({
@@ -419,7 +434,7 @@ class MangaTranslatorHandler(BaseHTTPRequestHandler):
                 "service": "manga-translator-backend",
                 "ocr_engine": "RapidOCR",
                 "word_segmentation": has_wordninja,
-                "version": "2.2.0",
+                "version": "2.3.0",
                 "features": ["detect", "translate-region", "translate-legacy", "3-page-window"],
                 "cached_pages": len(DETECTION_CACHE),
                 "cached_translations": len(TRANSLATION_CACHE),
@@ -583,9 +598,10 @@ class MangaTranslatorHandler(BaseHTTPRequestHandler):
 
 def main():
     server_address = (HOST, PORT)
-    httpd = HTTPServer(server_address, MangaTranslatorHandler)
+    httpd = ThreadingHTTPServer(server_address, MangaTranslatorHandler)
+    httpd.daemon_threads = True
     print("=" * 68)
-    print("   Manga Translator PT-BR — Backend v2.2.0 Ativo (Progressivo)")
+    print("   Manga Translator PT-BR — Backend v2.3.0 Ativo (Progressivo)")
     print("=" * 68)
     print(f" Endpoints ativos:")
     print(f"   - Health Check:     http://{HOST}:{PORT}/health")
